@@ -79,9 +79,15 @@ export function parseBridgeArgs(argv) {
       case "--root":
         options.roots.push(token.startsWith("--root=") ? token.slice("--root=".length) : takeValue());
         break;
-      case "--idle-minutes":
-        options.idleMs = Math.max(1, Number(takeValue())) * 60 * 1000;
+      case "--idle-minutes": {
+        const value = takeValue();
+        const minutes = Number(value);
+        if (!Number.isFinite(minutes) || minutes <= 0) {
+          throw new Error(`Invalid --idle-minutes: ${value}`);
+        }
+        options.idleMs = minutes * 60 * 1000;
         break;
+      }
       default:
         throw new Error(`Unknown argument: ${token}\n${usage()}`);
     }
@@ -317,6 +323,9 @@ export function runGitSync(root, { action, branch, message }) {
 }
 
 export function createBridgeServer({ token, roots, idleMs = DEFAULT_IDLE_MS, env = process.env, log = () => {}, brokerOptions = {} }) {
+  if (!Number.isFinite(idleMs) || idleMs <= 0) {
+    idleMs = DEFAULT_IDLE_MS;
+  }
   /** @type {Map<string, any>} */
   const sessions = new Map();
 

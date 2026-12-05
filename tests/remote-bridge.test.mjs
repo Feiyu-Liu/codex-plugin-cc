@@ -12,6 +12,7 @@ import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import {
   isAuthorized,
   loadToken,
+  parseBridgeArgs,
   parseListen,
   parseRoots,
   rewriteMessageCwd
@@ -144,6 +145,14 @@ async function waitFor(predicate, { timeoutMs = 10000, intervalMs = 100 } = {}) 
   }
   throw new Error("Timed out waiting for condition.");
 }
+
+test("bridge args require finite positive idle minutes", () => {
+  assert.equal(parseBridgeArgs(["--idle-minutes", "5"]).idleMs, 300000);
+  assert.equal(parseBridgeArgs(["--idle-minutes", "0.5"]).idleMs, 30000);
+  for (const value of ["abc", "0", "-3", "", "NaN", "Infinity", "-Infinity"]) {
+    assert.throws(() => parseBridgeArgs(["--idle-minutes", value]), /Invalid --idle-minutes/);
+  }
+});
 
 test("bridge config helpers enforce loopback, workspaces, token strength and cwd rewriting", () => {
   assert.deepEqual(parseListen("127.0.0.1:8787"), { host: "127.0.0.1", port: 8787 });
