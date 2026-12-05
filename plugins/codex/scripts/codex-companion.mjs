@@ -187,14 +187,16 @@ async function checkRemoteBridge(cwd) {
     const health = await getRemoteHealth(remote);
     const workspaces = Array.isArray(health?.workspaces) ? health.workspaces : [];
     const resolution = await bridgeRequest(remote, "POST", "/resolve", { workspace: remote.workspace, origin: remote.origin });
-    const workspaceKnown = resolution.status === 200;
-    const workspace = workspaceKnown ? resolution.body.workspace : remote.workspace;
+    const workspaceKnown = resolution.status === 200 || (resolution.status === 404 && workspaces.includes(remote.workspace));
+    const workspace = resolution.status === 200 ? resolution.body.workspace : remote.workspace;
+    const workspaceAmbiguous = resolution.status === 409;
     const codexOk = health?.codex?.available !== false;
     return {
       url: remote.url,
       workspace,
       reachable: true,
       workspaceKnown,
+      workspaceAmbiguous,
       workspaces,
       bridgeVersion: health?.bridgeVersion ?? null,
       codex: {
@@ -203,7 +205,9 @@ async function checkRemoteBridge(cwd) {
         detail: [
           `remote bridge ${remote.url}`,
           health?.codex?.detail ? `remote ${health.codex.detail}` : null,
-          workspaceKnown ? `workspace ${workspace}` : `workspace ${remote.workspace} is not configured on the bridge (available: ${workspaces.join(", ") || "none"})`
+          workspaceKnown ? `workspace ${workspace}` : workspaceAmbiguous
+            ? `workspace ${remote.workspace} is ambiguous on the bridge (multiple matching repositories)`
+            : `workspace ${remote.workspace} is not configured on the bridge (available: ${workspaces.join(", ") || "none"})`
         ]
           .filter(Boolean)
           .join("; ")
@@ -250,6 +254,8 @@ async function buildSetupReport(cwd, actionsTaken = []) {
   if (remoteStatus) {
     if (!remoteStatus.reachable) {
       nextSteps.push("Start `codex-bridge.mjs serve` and the Cloudflare tunnel on the remote machine, and check the bearer token saved for the bridge host.");
+    } else if (remoteStatus.workspaceAmbiguous) {
+      nextSteps.push(`Workspace ${remoteStatus.workspace} is ambiguous. Add an explicit \`--root ${remoteStatus.workspace}=<path>\` mapping, or set CODEX_COMPANION_REMOTE_WORKSPACE to a unique matching repository directory name.`);
     } else if (!remoteStatus.workspaceKnown) {
       nextSteps.push(`Add \`--root ${remoteStatus.workspace}=<path>\` or \`--root-dir <parent-directory>\` to the bridge, or set CODEX_COMPANION_REMOTE_WORKSPACE to one of: ${remoteStatus.workspaces.join(", ") || "(none)"}.`);
     } else if (!authStatus.loggedIn && authStatus.requiresOpenaiAuth) {

@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
@@ -300,6 +301,66 @@ test("bridge event log survives a lost poll response and blocks broker shutdown"
   await bridgeCall(config, "DELETE", `/sessions/${sessionId}`);
   const gone = await bridgeRequest(config, "GET", `/sessions/${sessionId}/events?after=0&wait=0`);
   assert.equal(gone.status, 404);
+});
+
+test("setup falls back only when an older bridge has no resolve route", async (t) => {
+  let resolveStatus = 404;
+  const server = http.createServer((request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    if (!isAuthorized(request.headers.authorization, TOKEN)) {
+      response.writeHead(401).end(JSON.stringify({ error: "Unauthorized" }));
+    } else if (request.method === "GET" && request.url === "/v1/health") {
+      response.end(JSON.stringify({
+        ok: true, bridgeVersion: "1.0.6",
+        codex: { available: true, detail: "codex-cli x" }, workspaces: ["proj"]
+      }));
+    } else if (request.url === "/v1/resolve" && resolveStatus === null) {
+      request.socket.destroy();
+    } else {
+      response.writeHead(request.url === "/v1/resolve" ? resolveStatus : 404).end(JSON.stringify({ error: "Unavailable" }));
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  for (const [status, workspace, known] of [
+    [404, "proj", true], [404, "nope", false],
+    [403, "proj", false], [409, "proj", false],
+    [500, "proj", false], [null, "proj", false]
+  ]) {
+    resolveStatus = status;
+    // run() is synchronous; keep the test thread free to serve HTTP requests.
+    const result = await new Promise((resolve, reject) => {
+      const worker = new Worker(`
+        const { parentPort, workerData } = require("node:worker_threads");
+        import(${JSON.stringify(new URL("./helpers.mjs", import.meta.url).href)}).then(({ run }) => {
+          parentPort.postMessage(run(process.execPath, [workerData.script, "setup", "--json"], {
+            cwd: workerData.cwd, env: workerData.env, keepRemoteEnv: true
+          }));
+        });
+      `, { eval: true, workerData: {
+        script: COMPANION, cwd,
+        env: {
+          ...process.env,
+          CODEX_COMPANION_REMOTE_URL: `http://127.0.0.1:${server.address().port}`,
+          CODEX_COMPANION_REMOTE_TOKEN: TOKEN,
+          CODEX_COMPANION_REMOTE_WORKSPACE: workspace,
+          CLAUDE_PLUGIN_DATA: makeTempDir()
+        }
+      } });
+      worker.once("message", resolve);
+      worker.once("error", reject);
+    });
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.remote.reachable, status !== null);
+    assert.equal(report.remote.workspaceKnown, known);
+    assert.equal(report.remote.workspace, workspace);
+    if (status === 409) {
+      assert.match(report.remote.codex.detail, /ambiguous/);
+      assert.ok(report.nextSteps.some((step) => /ambiguous/.test(step)));
+    }
+  }
 });
 
 test("setup reports the remote bridge as ready without a local codex binary", async (t) => {
