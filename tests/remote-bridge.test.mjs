@@ -3,6 +3,7 @@ import path from "node:path";
 import process from "node:process";
 import test from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -192,6 +193,31 @@ test("remote config requires https except for loopback and honors NO_PROXY", () 
   assert.equal(shouldBypassProxy("a.internal", { NO_PROXY: "localhost,.internal" }), true);
   assert.equal(shouldBypassProxy("svc.cluster.local", { NO_PROXY: "*.cluster.local" }), true);
   assert.equal(shouldBypassProxy("127.0.0.1", {}), true);
+});
+
+test("https bridge requests go through the HTTPS_PROXY CONNECT tunnel instead of connecting directly", async (t) => {
+  const connects = [];
+  const proxy = http.createServer();
+  proxy.on("connect", (request, socket) => {
+    connects.push(request.url);
+    // Accept the tunnel, then drop it: the TLS handshake fails, but the CONNECT proves the route.
+    socket.end("HTTP/1.1 200 Connection Established\r\n\r\n");
+  });
+  await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => proxy.close());
+
+  const config = getRemoteConfig("/tmp", {
+    CODEX_COMPANION_REMOTE_URL: "https://codex.bridge.invalid",
+    CODEX_COMPANION_REMOTE_WORKSPACE: "proj",
+    HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}`,
+    NO_PROXY: "localhost"
+  });
+  await assert.rejects(bridgeRequest(config, "GET", "/health", undefined, { timeoutMs: 5000 }), (error) => {
+    // A direct connection would fail DNS resolution for the .invalid host instead.
+    assert.doesNotMatch(String(error?.code ?? error?.message), /ENOTFOUND|EAI_AGAIN/);
+    return true;
+  });
+  assert.deepEqual(connects, ["codex.bridge.invalid:443"]);
 });
 
 test("bridge rejects missing or wrong tokens and unknown workspaces", async (t) => {

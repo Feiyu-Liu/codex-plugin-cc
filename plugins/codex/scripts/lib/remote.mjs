@@ -223,10 +223,13 @@ export async function bridgeRequest(config, method, apiPath, body = undefined, o
       path: `${targetUrl.pathname}${targetUrl.search}`,
       method,
       headers,
-      agent: false,
       timeout: timeoutMs
     };
-    if (tunnelSocket) {
+    if (!tunnelSocket) {
+      requestOptions.agent = false;
+    } else {
+      // Node only honors createConnection when no agent is set: `agent: false`
+      // would silently open a direct connection and bypass the proxy.
       requestOptions.createConnection = () => {
         const secureSocket = tls.connect({ socket: tunnelSocket, servername: targetUrl.hostname, ALPNProtocols: ["http/1.1"] });
         secureSocket.on("error", () => {});
