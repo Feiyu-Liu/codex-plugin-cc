@@ -53,6 +53,7 @@ import {
   SESSION_ID_ENV
 } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
+import { getRemoteConfig, getRemoteHealth, runRemoteGitSync } from "./lib/remote.mjs";
 import {
   renderNativeReviewResult,
   renderReviewResult,
@@ -83,7 +84,8 @@ function printUsage() {
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
-      "  node scripts/codex-companion.mjs cancel [job-id] [--json]"
+      "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
+      "  node scripts/codex-companion.mjs remote-sync (--pull <branch> | --push <branch> --message <text>) [--json]"
     ].join("\n")
   );
 }
@@ -179,19 +181,82 @@ function firstMeaningfulLine(text, fallback) {
   return line ?? fallback;
 }
 
+async function checkRemoteBridge(cwd) {
+  const remote = getRemoteConfig(cwd);
+  try {
+    const health = await getRemoteHealth(remote);
+    const workspaces = Array.isArray(health?.workspaces) ? health.workspaces : [];
+    const workspaceKnown = workspaces.includes(remote.workspace);
+    const codexOk = health?.codex?.available !== false;
+    return {
+      url: remote.url,
+      workspace: remote.workspace,
+      reachable: true,
+      workspaceKnown,
+      workspaces,
+      bridgeVersion: health?.bridgeVersion ?? null,
+      codex: {
+        available: codexOk && workspaceKnown,
+        remote: true,
+        detail: [
+          `remote bridge ${remote.url}`,
+          health?.codex?.detail ? `remote ${health.codex.detail}` : null,
+          workspaceKnown ? `workspace ${remote.workspace}` : `workspace ${remote.workspace} is not configured on the bridge (available: ${workspaces.join(", ") || "none"})`
+        ]
+          .filter(Boolean)
+          .join("; ")
+      }
+    };
+  } catch (error) {
+    return {
+      url: remote.url,
+      workspace: remote.workspace,
+      reachable: false,
+      workspaceKnown: false,
+      workspaces: [],
+      bridgeVersion: null,
+      codex: {
+        available: false,
+        remote: true,
+        detail: `remote bridge ${remote.url} unreachable: ${error instanceof Error ? error.message : String(error)}`
+      }
+    };
+  }
+}
+
 async function buildSetupReport(cwd, actionsTaken = []) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const nodeStatus = binaryAvailable("node", ["--version"], { cwd });
   const npmStatus = binaryAvailable("npm", ["--version"], { cwd });
-  const codexStatus = getCodexAvailability(cwd);
-  const authStatus = await getCodexAuthStatus(cwd);
+  const remoteStatus = getRemoteConfig(cwd) ? await checkRemoteBridge(cwd) : null;
+  const codexStatus = remoteStatus ? remoteStatus.codex : getCodexAvailability(cwd);
+  const authStatus = remoteStatus && !codexStatus.available
+    ? {
+        available: false,
+        loggedIn: false,
+        detail: "skipped: remote Codex runtime is not ready",
+        source: "remote",
+        authMethod: null,
+        verified: null,
+        requiresOpenaiAuth: null,
+        provider: null
+      }
+    : await getCodexAuthStatus(cwd);
   const config = getConfig(workspaceRoot);
 
   const nextSteps = [];
-  if (!codexStatus.available) {
+  if (remoteStatus) {
+    if (!remoteStatus.reachable) {
+      nextSteps.push("Start `codex-bridge.mjs serve` and the Cloudflare tunnel on the remote machine, and check the bearer token saved for the bridge host.");
+    } else if (!remoteStatus.workspaceKnown) {
+      nextSteps.push(`Add \`--root ${remoteStatus.workspace}=<path>\` to the bridge, or set CODEX_COMPANION_REMOTE_WORKSPACE to one of: ${remoteStatus.workspaces.join(", ") || "(none)"}.`);
+    } else if (!authStatus.loggedIn && authStatus.requiresOpenaiAuth) {
+      nextSteps.push("Run `codex login` on the remote machine.");
+    }
+  } else if (!codexStatus.available) {
     nextSteps.push("Install Codex with `npm install -g @openai/codex`.");
   }
-  if (codexStatus.available && !authStatus.loggedIn && authStatus.requiresOpenaiAuth) {
+  if (!remoteStatus && codexStatus.available && !authStatus.loggedIn && authStatus.requiresOpenaiAuth) {
     nextSteps.push("Run `!codex login`.");
     nextSteps.push("If browser login is blocked, retry with `!codex login --device-auth` or `!codex login --with-api-key`.");
   }
@@ -206,6 +271,7 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     codex: codexStatus,
     auth: authStatus,
     sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
+    remote: remoteStatus,
     reviewGateEnabled: Boolean(config.stopReviewGate),
     actionsTaken,
     nextSteps
@@ -829,6 +895,11 @@ async function handleTransfer(argv) {
   });
 
   const cwd = resolveCommandCwd(options);
+  if (getRemoteConfig(cwd)) {
+    throw new Error(
+      "Claude session transfer is not supported with a remote Codex bridge: the Claude transcript lives on this machine and the remote Codex cannot read it."
+    );
+  }
   const { payload, rendered } = await executeTransfer(cwd, {
     source: options.source
   });
@@ -1021,6 +1092,67 @@ async function handleCancel(argv) {
   outputCommandResult(payload, renderCancelReport(nextJob), options.json);
 }
 
+const REMOTE_SYNC_BRANCH_PATTERN = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[A-Za-z0-9._\/-]{1,200}(?<![./])$/;
+
+function renderRemoteSyncResult(result) {
+  const lines = [`# Remote Git Sync (${result.action} ${result.branch})`, ""];
+  lines.push(result.ok ? "Status: ok" : "Status: failed");
+  if (result.head) {
+    lines.push(`Remote HEAD: ${result.head}`);
+  }
+  if (result.detail) {
+    lines.push(`Detail: ${result.detail}`);
+  }
+  for (const step of result.steps ?? []) {
+    lines.push("", `$ ${step.command}  (exit ${step.exitCode})`);
+    const output = [step.stdout, step.stderr].map((value) => String(value ?? "").trim()).filter(Boolean).join("\n");
+    if (output) {
+      lines.push(output);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+async function handleRemoteSync(argv) {
+  const { options } = parseCommandInput(argv, {
+    valueOptions: ["cwd", "pull", "push", "message"],
+    booleanOptions: ["json"],
+    aliasMap: { m: "message" }
+  });
+  const cwd = resolveCommandCwd(options);
+  const remote = getRemoteConfig(cwd);
+  if (!remote) {
+    throw new Error("remote-sync requires CODEX_COMPANION_REMOTE_URL to point at a codex-bridge.");
+  }
+  if (Boolean(options.pull) === Boolean(options.push)) {
+    throw new Error("Choose exactly one of --pull <branch> or --push <branch>.");
+  }
+  const action = options.pull ? "pull" : "push";
+  const branch = String(options.pull ?? options.push).trim();
+  if (!REMOTE_SYNC_BRANCH_PATTERN.test(branch)) {
+    throw new Error(`Invalid branch name: ${branch}`);
+  }
+  const message = options.message ? String(options.message) : null;
+  if (action === "push" && !message?.trim()) {
+    throw new Error("remote-sync --push requires --message <commit message>.");
+  }
+
+  let result;
+  try {
+    result = await runRemoteGitSync(remote, { action, branch, message });
+  } catch (error) {
+    const body = error?.body;
+    result = body && Array.isArray(body.steps)
+      ? body
+      : { ok: false, action, branch, steps: [], detail: error instanceof Error ? error.message : String(error) };
+  }
+  result = { action, branch, ...result };
+  outputCommandResult(result, renderRemoteSyncResult(result), options.json);
+  if (!result.ok) {
+    process.exitCode = 1;
+  }
+}
+
 async function main() {
   const [subcommand, ...argv] = process.argv.slice(2);
   if (!subcommand || subcommand === "help" || subcommand === "--help") {
@@ -1060,6 +1192,9 @@ async function main() {
       break;
     case "cancel":
       await handleCancel(argv);
+      break;
+    case "remote-sync":
+      await handleRemoteSync(argv);
       break;
     default:
       throw new Error(`Unknown subcommand: ${subcommand}`);

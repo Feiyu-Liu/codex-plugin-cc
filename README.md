@@ -12,6 +12,8 @@ they already have.
 - `/codex:review` for a normal read-only Codex review
 - `/codex:adversarial-review` for a steerable challenge review
 - `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, and `/codex:cancel` to delegate work, hand off sessions, and manage background jobs
+- `/codex:delegate` to keep Claude as the supervisor (plan, review, rework) while Codex makes the code changes
+- an optional remote bridge so a cloud Claude Code session can drive Codex on your own machine ([docs/remote-bridge.md](docs/remote-bridge.md))
 
 ## Requirements
 
@@ -176,6 +178,22 @@ Examples:
 ```
 
 The plugin's existing `SessionStart` hook supplies the current transcript path automatically; `--source` is available as a manual override. The transfer uses Codex's external-agent session importer, so it follows the same conversion rules as importing Claude history in the Codex App and creates visible turns that can be continued in the App or TUI. The source must be under `~/.claude/projects`, and older Codex versions that do not expose session import must be upgraded before using this command.
+
+### `/codex:delegate`
+
+Makes Claude the supervisor and Codex the executor for a goal. For each step, Claude does the following:
+- splits the goal into small steps
+- dispatches the step to Codex with `task --write` in the background, and is woken when it finishes rather than polling
+- reviews the diff and runs the tests itself
+- either accepts the step or sends concrete rework to the same Codex thread with `--resume-last`, up to 3 rounds per step
+
+Claude does not edit project files in this mode.
+
+```bash
+/codex:delegate --branch feature/cli-flags add a --version flag and tests
+```
+
+When `CODEX_COMPANION_REMOTE_URL` is set, Codex runs on a remote machine behind `codex-bridge.mjs`, and code moves through GitHub with `remote-sync --pull/--push`. See [docs/remote-bridge.md](docs/remote-bridge.md) for the setup, which uses a Cloudflare named tunnel, a bearer token, and a workspace allowlist.
 
 ### `/codex:status`
 

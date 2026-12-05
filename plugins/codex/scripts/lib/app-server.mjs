@@ -15,6 +15,13 @@ import readline from "node:readline";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
 import { terminateProcessTree } from "./process.mjs";
+import {
+  bridgeCall,
+  bridgeCallWithRetry,
+  DEFAULT_LONG_POLL_WAIT_SECONDS,
+  getRemoteConfig,
+  RemoteBridgeError
+} from "./remote.mjs";
 
 const PLUGIN_MANIFEST_URL = new URL("../../.claude-plugin/plugin.json", import.meta.url);
 const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"));
@@ -125,6 +132,14 @@ class AppServerClientBase {
       message = JSON.parse(line);
     } catch (error) {
       this.handleExit(createProtocolError(`Failed to parse codex app-server JSONL: ${error.message}`, { line }));
+      return;
+    }
+
+    this.handleMessage(message);
+  }
+
+  handleMessage(message) {
+    if (!message || typeof message !== "object") {
       return;
     }
 
@@ -332,8 +347,154 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
   }
 }
 
+/**
+ * Talks to a codex-bridge.mjs on another machine over HTTPS request/response
+ * calls. Outbound JSON-RPC messages are POSTed in order; inbound messages are
+ * fetched by long-polling a sequence-numbered event log, so a dropped poll can
+ * resume without losing events.
+ */
+class RemoteCodexAppServerClient extends AppServerClientBase {
+  constructor(cwd, options = {}) {
+    super(cwd, options);
+    this.transport = "remote";
+    this.remote = options.remoteConfig;
+    this.sessionId = null;
+    this.outbox = [];
+    this.flushing = null;
+    this.nextBatch = 1;
+    this.lastSeq = 0;
+    this.pollAbort = new AbortController();
+    this.pollLoop = null;
+    this.longPollWaitSeconds = options.longPollWaitSeconds ?? DEFAULT_LONG_POLL_WAIT_SECONDS;
+  }
+
+  async initialize() {
+    const created = await bridgeCallWithRetry(
+      this.remote,
+      "POST",
+      "/sessions",
+      { workspace: this.remote.workspace },
+      { timeoutMs: 30000, retryBudgetMs: 30000 }
+    );
+    if (!created?.sessionId) {
+      throw new RemoteBridgeError("Remote bridge did not return a session id.");
+    }
+    this.sessionId = created.sessionId;
+    this.remoteWorkspace = created.workspace ?? this.remote.workspace;
+    this.pollLoop = this.runPollLoop();
+
+    await this.request("initialize", {
+      clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
+      capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
+    });
+    this.notify("initialized", {});
+  }
+
+  sessionPath(suffix = "") {
+    return `/sessions/${encodeURIComponent(this.sessionId)}${suffix}`;
+  }
+
+  async runPollLoop() {
+    const signal = this.pollAbort.signal;
+    while (!signal.aborted && !this.exitResolved) {
+      let response;
+      try {
+        response = await bridgeCallWithRetry(
+          this.remote,
+          "GET",
+          this.sessionPath(`/events?after=${this.lastSeq}&wait=${this.longPollWaitSeconds}`),
+          undefined,
+          { timeoutMs: (this.longPollWaitSeconds + 30) * 1000, signal }
+        );
+      } catch (error) {
+        if (signal.aborted) {
+          return;
+        }
+        this.handleExit(
+          createProtocolError(`Lost connection to the remote Codex bridge: ${error instanceof Error ? error.message : String(error)}`)
+        );
+        return;
+      }
+
+      for (const event of response?.events ?? []) {
+        if (typeof event?.seq !== "number" || event.seq <= this.lastSeq) {
+          continue;
+        }
+        this.lastSeq = event.seq;
+        this.handleMessage(event.message);
+      }
+
+      if (response?.closed) {
+        const detail = response.error ? `: ${response.error}` : ".";
+        this.handleExit(this.closed ? null : createProtocolError(`Remote Codex runtime closed the session${detail}`));
+        return;
+      }
+    }
+  }
+
+  sendMessage(message) {
+    if (!this.sessionId) {
+      throw new Error("Remote Codex bridge session is not connected.");
+    }
+    this.outbox.push(message);
+    if (!this.flushing) {
+      this.flushing = this.flushOutbox().finally(() => {
+        this.flushing = null;
+      });
+    }
+  }
+
+  async flushOutbox() {
+    while (this.outbox.length > 0 && !this.exitResolved) {
+      const messages = this.outbox.splice(0, this.outbox.length);
+      const batch = this.nextBatch;
+      this.nextBatch += 1;
+      try {
+        await bridgeCallWithRetry(this.remote, "POST", this.sessionPath("/messages"), { batch, messages }, { timeoutMs: 30000 });
+      } catch (error) {
+        this.handleExit(
+          createProtocolError(`Failed to send to the remote Codex bridge: ${error instanceof Error ? error.message : String(error)}`)
+        );
+        return;
+      }
+    }
+  }
+
+  async close() {
+    if (this.closed) {
+      await this.exitPromise;
+      return;
+    }
+    this.closed = true;
+    if (this.flushing) {
+      await this.flushing.catch(() => {});
+    }
+    this.pollAbort.abort();
+    if (this.sessionId) {
+      await bridgeCall(this.remote, "DELETE", this.sessionPath(), undefined, { timeoutMs: 10000 }).catch(() => {});
+    }
+    this.handleExit(this.exitError);
+    await this.pollLoop?.catch(() => {});
+    await this.exitPromise;
+  }
+}
+
 export class CodexAppServerClient {
   static async connect(cwd, options = {}) {
+    const remoteConfig = options.disableRemote
+      ? null
+      : (options.remoteConfig ?? getRemoteConfig(cwd, options.env ?? process.env));
+    if (remoteConfig) {
+      const remoteClient = new RemoteCodexAppServerClient(cwd, { ...options, remoteConfig });
+      try {
+        await remoteClient.initialize();
+      } catch (error) {
+        await remoteClient.close().catch(() => {});
+        throw error;
+      }
+      return remoteClient;
+    }
+
     let brokerEndpoint = null;
     if (!options.disableBroker) {
       brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;

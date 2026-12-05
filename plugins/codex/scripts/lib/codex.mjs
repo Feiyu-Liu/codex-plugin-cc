@@ -43,6 +43,7 @@ import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
+import { getRemoteConfig, isRemoteMode } from "./remote.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
@@ -618,6 +619,19 @@ async function withAppServer(cwd, fn) {
     await client.close();
     return result;
   } catch (error) {
+    if (client?.transport === "remote" || isRemoteMode()) {
+      if (client) {
+        await client.close().catch(() => {});
+      }
+      if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {
+        throw new Error(
+          "The remote Codex runtime is busy with another review or task. Wait for it to finish (check `/codex:status`) or cancel it, then retry.",
+          { cause: error }
+        );
+      }
+      throw error;
+    }
+
     const brokerRequested = client?.transport === "broker" || Boolean(process.env[BROKER_ENDPOINT_ENV]);
     const shouldRetryDirect =
       (client?.transport === "broker" && error?.rpcCode === BROKER_BUSY_RPC_CODE) ||
@@ -884,6 +898,15 @@ async function getCodexAuthStatusFromClient(client, cwd) {
 }
 
 export function getCodexAvailability(cwd) {
+  if (isRemoteMode()) {
+    const remote = getRemoteConfig(cwd);
+    return {
+      available: true,
+      remote: true,
+      detail: `remote bridge ${remote.url} (workspace ${remote.workspace}); run setup to verify the remote Codex runtime`
+    };
+  }
+
   const versionStatus = binaryAvailable("codex", ["--version"], { cwd });
   if (!versionStatus.available) {
     return versionStatus;
@@ -904,6 +927,16 @@ export function getCodexAvailability(cwd) {
 }
 
 export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) {
+  const remote = getRemoteConfig(cwd, env);
+  if (remote) {
+    return {
+      mode: "remote",
+      label: "remote bridge",
+      detail: `Codex runs on the remote machine behind ${remote.url} (workspace ${remote.workspace}).`,
+      endpoint: remote.url
+    };
+  }
+
   const endpoint = env?.[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd)?.endpoint ?? null;
   if (endpoint) {
     return {
@@ -1056,6 +1089,11 @@ export async function runAppServerReview(cwd, options = {}) {
 }
 
 export async function importExternalAgentSession(cwd, options = {}) {
+  if (isRemoteMode()) {
+    throw new Error(
+      "Claude session transfer is not supported with a remote Codex bridge: the Claude transcript lives on this machine and the remote Codex cannot read it."
+    );
+  }
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
     throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");

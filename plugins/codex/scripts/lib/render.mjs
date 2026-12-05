@@ -190,6 +190,16 @@ export function renderSetupReport(report) {
     ""
   ];
 
+  if (report.remote) {
+    const remote = report.remote;
+    lines.splice(
+      lines.length - 1,
+      0,
+      `- remote bridge: ${remote.reachable ? "reachable" : "unreachable"} (${remote.url})${remote.bridgeVersion ? `, bridge v${remote.bridgeVersion}` : ""}`,
+      `- remote workspace: ${remote.workspace}${remote.workspaceKnown ? "" : " (not configured on the bridge)"}`
+    );
+  }
+
   if (report.actionsTaken.length > 0) {
     lines.push("Actions taken:");
     for (const action of report.actionsTaken) {

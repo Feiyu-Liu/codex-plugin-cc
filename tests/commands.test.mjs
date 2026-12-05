@@ -75,6 +75,7 @@ test("continue is not exposed as a user-facing command", () => {
   assert.deepEqual(commandFiles, [
     "adversarial-review.md",
     "cancel.md",
+    "delegate.md",
     "rescue.md",
     "result.md",
     "review.md",
@@ -82,6 +83,22 @@ test("continue is not exposed as a user-facing command", () => {
     "status.md",
     "transfer.md"
   ]);
+});
+
+test("delegate command keeps Claude as supervisor and dispatches without polling", () => {
+  const delegate = read("commands/delegate.md");
+  const skill = read("skills/codex-supervisor/SKILL.md");
+
+  assert.match(delegate, /allowed-tools:\s*Bash\(node:\*\),\s*Bash\(git:\*\),\s*Read,\s*Glob,\s*Grep,\s*AskUserQuestion/);
+  assert.doesNotMatch(delegate, /allowed-tools:.*\b(Edit|Write)\b/);
+  assert.match(delegate, /Do not edit project files yourself/);
+  assert.match(delegate, /run_in_background: true/);
+  assert.match(delegate, /Do not poll/);
+  assert.match(delegate, /remote-sync --pull <branch>/);
+  assert.match(delegate, /remote-sync --push <branch>/);
+  assert.match(delegate, /--resume-last/);
+  assert.match(skill, /user-invocable: false/);
+  assert.match(skill, /Never poll `status` in a loop/);
 });
 
 test("rescue command absorbs continue semantics", () => {
