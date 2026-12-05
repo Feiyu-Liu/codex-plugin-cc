@@ -3,6 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { spawnSync } from "node:child_process";
+import { REMOTE_URL_ENV, REMOTE_TOKEN_ENV, REMOTE_WORKSPACE_ENV } from "../plugins/codex/scripts/lib/remote.mjs";
+
+export function scrubRemoteEnv(env) {
+  const cleanEnv = { ...env };
+  for (const name of [REMOTE_URL_ENV, REMOTE_TOKEN_ENV, REMOTE_WORKSPACE_ENV]) {
+    delete cleanEnv[name];
+  }
+  return cleanEnv;
+}
 
 export function makeTempDir(prefix = "codex-plugin-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -15,7 +24,7 @@ export function writeExecutable(filePath, source) {
 export function run(command, args, options = {}) {
   return spawnSync(command, args, {
     cwd: options.cwd,
-    env: options.env,
+    env: options.keepRemoteEnv ? options.env : scrubRemoteEnv(options.env ?? process.env),
     encoding: "utf8",
     input: options.input,
     shell: options.shell ?? (process.platform === "win32" && !path.isAbsolute(command)),

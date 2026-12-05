@@ -131,7 +131,7 @@ function findFile(dir, name) {
 }
 
 function runCompanion(ctx, args, cwd = ctx.cloudRepo) {
-  return run("node", [COMPANION, ...args], { cwd, env: ctx.env });
+  return run("node", [COMPANION, ...args], { cwd, env: ctx.env, keepRemoteEnv: true });
 }
 
 async function waitFor(predicate, { timeoutMs = 10000, intervalMs = 100 } = {}) {
@@ -296,7 +296,8 @@ test("setup reports the remote bridge as ready without a local codex binary", as
 
   const misnamed = run("node", [COMPANION, "setup", "--json"], {
     cwd: ctx.cloudRepo,
-    env: { ...ctx.env, CODEX_COMPANION_REMOTE_WORKSPACE: "nope" }
+    env: { ...ctx.env, CODEX_COMPANION_REMOTE_WORKSPACE: "nope" },
+    keepRemoteEnv: true
   });
   const misnamedReport = JSON.parse(misnamed.stdout);
   assert.equal(misnamedReport.ready, false);
