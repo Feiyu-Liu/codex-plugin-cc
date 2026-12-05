@@ -9,6 +9,7 @@
  * CONNECT tunnel; TLS trust comes from Node's defaults plus
  * NODE_EXTRA_CA_CERTS.
  */
+import { spawnSync } from "node:child_process";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
@@ -74,12 +75,31 @@ export function getRemoteConfig(cwd = process.cwd(), env = process.env) {
   if (!baseUrl) {
     return null;
   }
+  const result = spawnSync("git", ["remote", "get-url", "origin"], {
+    cwd: resolveWorkspaceRoot(cwd), encoding: "utf8", timeout: 3000, windowsHide: true
+  });
+  let origin = result.status === 0 ? result.stdout.trim() || null : null;
+  if (origin) {
+    if (origin.includes("://")) {
+      try {
+        const url = new URL(origin);
+        url.username = "";
+        url.password = "";
+        origin = url.toString();
+      } catch {
+        origin = null;
+      }
+    } else {
+      origin = origin.replace(/^[^/]*@/, "");
+    }
+  }
   const token = String(env?.[REMOTE_TOKEN_ENV] ?? "").trim() || null;
   return {
     baseUrl,
     url: baseUrl.toString().replace(/\/$/, ""),
     token,
     workspace: resolveRemoteWorkspace(cwd, env),
+    origin,
     env
   };
 }
@@ -366,7 +386,7 @@ export async function runRemoteGitSync(config, { action, branch, message = null 
     config,
     "POST",
     "/git",
-    { workspace: config.workspace, action, branch, message },
+    { workspace: config.workspace, origin: config.origin, action, branch, message },
     { timeoutMs: 180000 }
   );
 }

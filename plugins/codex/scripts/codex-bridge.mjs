@@ -12,7 +12,7 @@
  * - git sync runs a fixed command sequence, never arbitrary commands
  *
  * Usage:
- *   node codex-bridge.mjs serve --token-file <path> --root <name>=<dir> [--root ...] [--listen 127.0.0.1:8787]
+ *   node codex-bridge.mjs serve --token-file <path> [--root <name>=<dir> ...] [--root-dir <dir> ...] [--listen 127.0.0.1:8787]
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -47,14 +47,14 @@ const PROTECTED_BRANCHES = new Set(["main", "master"]);
 function usage() {
   return [
     "Usage:",
-    "  node codex-bridge.mjs serve --token-file <path> --root <name>=<dir> [--root <name>=<dir> ...] [--listen 127.0.0.1:8787]",
+    "  node codex-bridge.mjs serve --token-file <path> [--root <name>=<dir> ...] [--root-dir <dir> ...] [--listen 127.0.0.1:8787]",
     "",
     `The token may also come from ${TOKEN_ENV}. The token file must not be readable by group or others.`
   ].join("\n");
 }
 
 export function parseBridgeArgs(argv) {
-  const options = { listen: DEFAULT_LISTEN, roots: [], tokenFile: null, idleMs: DEFAULT_IDLE_MS };
+  const options = { listen: DEFAULT_LISTEN, roots: [], rootDirs: [], tokenFile: null, idleMs: DEFAULT_IDLE_MS };
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
     const [flag, inline] = token.startsWith("--") ? token.split("=", 2) : [token, undefined];
@@ -78,6 +78,9 @@ export function parseBridgeArgs(argv) {
         break;
       case "--root":
         options.roots.push(token.startsWith("--root=") ? token.slice("--root=".length) : takeValue());
+        break;
+      case "--root-dir":
+        options.rootDirs.push(token.startsWith("--root-dir=") ? token.slice("--root-dir=".length) : takeValue());
         break;
       case "--idle-minutes": {
         const value = takeValue();
@@ -111,7 +114,7 @@ export function parseListen(value) {
   return { host, port };
 }
 
-export function parseRoots(specs) {
+export function parseRoots(specs, rootDirs = []) {
   const roots = new Map();
   for (const spec of specs) {
     const separator = spec.indexOf("=");
@@ -120,7 +123,7 @@ export function parseRoots(specs) {
     }
     const name = spec.slice(0, separator);
     const dir = spec.slice(separator + 1);
-    if (!WORKSPACE_NAME_PATTERN.test(name)) {
+    if (!WORKSPACE_NAME_PATTERN.test(name) || name.includes("..")) {
       throw new Error(`Invalid workspace name: ${name}`);
     }
     if (roots.has(name)) {
@@ -137,10 +140,104 @@ export function parseRoots(specs) {
     }
     roots.set(name, resolved);
   }
-  if (roots.size === 0) {
-    throw new Error(`At least one --root <name>=<dir> is required.\n${usage()}`);
+  if (roots.size === 0 && rootDirs.length === 0) {
+    throw new Error(`At least one --root <name>=<dir> or --root-dir <dir> is required.\n${usage()}`);
   }
   return roots;
+}
+
+export function parseRootDirs(dirs) {
+  return dirs.map((dir) => {
+    const root = fs.realpathSync(path.resolve(dir));
+    if (!fs.statSync(root).isDirectory()) {
+      throw new Error(`Workspace parent is not a directory: ${dir}`);
+    }
+    return root;
+  });
+}
+
+export function normalizeGitRemote(url) {
+  if (typeof url !== "string" || !url.trim() || /\s/.test(url.trim())) {
+    return null;
+  }
+  let value = url.trim();
+  if (!value.includes("://")) {
+    const scp = /^(?:[^@/:]+@)?([^/:]+):(.+)$/.exec(value);
+    if (!scp) {
+      return null;
+    }
+    value = `ssh://${scp[1]}/${scp[2]}`;
+  }
+  try {
+    const parsed = new URL(value);
+    const repo = parsed.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
+    if (!parsed.hostname || !repo || repo === "/") {
+      return null;
+    }
+    return `${parsed.hostname}${repo}`.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export function resolveWorkspace({ roots, rootDirs = [], workspace, origin }) {
+  const unknown = () => Object.assign(new Error("Unknown workspace."), { status: 403, code: "UNKNOWN_WORKSPACE" });
+  if (typeof workspace !== "string" || !WORKSPACE_NAME_PATTERN.test(workspace) || workspace.includes("..")) {
+    throw unknown();
+  }
+  if (roots.has(workspace)) {
+    return { name: workspace, root: roots.get(workspace) };
+  }
+  const candidates = [];
+  for (const dir of rootDirs) {
+    let names;
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!WORKSPACE_NAME_PATTERN.test(name) || name.includes("..")) {
+        continue;
+      }
+      try {
+        const root = fs.realpathSync(path.join(dir, name));
+        const relative = path.relative(dir, root);
+        if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)
+          || !fs.statSync(root).isDirectory() || !fs.existsSync(path.join(root, ".git"))) {
+          continue;
+        }
+        candidates.push({ name, root });
+      } catch {
+        // Ignore disappearing or inaccessible children.
+      }
+    }
+  }
+  const choose = (matches) => {
+    const unique = [...new Map(matches.map((candidate) => [candidate.root, candidate])).values()];
+    if (unique.length > 1) {
+      throw Object.assign(new Error("Ambiguous workspace."), { status: 409, code: "AMBIGUOUS_WORKSPACE" });
+    }
+    return unique[0];
+  };
+  const normalized = normalizeGitRemote(origin);
+  if (normalized) {
+    const matches = candidates.filter(({ root }) => {
+      const result = spawnSync("git", ["remote", "get-url", "origin"], {
+        cwd: root, encoding: "utf8", timeout: 3000, windowsHide: true
+      });
+      return result.status === 0 && normalizeGitRemote(result.stdout) === normalized;
+    });
+    if (matches.length) {
+      const named = matches.filter(({ name }) => name === workspace);
+      return choose(named.length ? named : matches);
+    }
+  }
+  const match = choose(candidates.filter(({ name }) => name === workspace));
+  if (!match) {
+    throw unknown();
+  }
+  return match;
 }
 
 export function loadToken({ tokenFile, env = process.env, platform = process.platform }) {
@@ -322,7 +419,7 @@ export function runGitSync(root, { action, branch, message }) {
   return { ok: true, action, branch, head: head.exitCode === 0 ? head.stdout : null, steps };
 }
 
-export function createBridgeServer({ token, roots, idleMs = DEFAULT_IDLE_MS, env = process.env, log = () => {}, brokerOptions = {} }) {
+export function createBridgeServer({ token, roots, rootDirs = [], idleMs = DEFAULT_IDLE_MS, env = process.env, log = () => {}, brokerOptions = {} }) {
   if (!Number.isFinite(idleMs) || idleMs <= 0) {
     idleMs = DEFAULT_IDLE_MS;
   }
@@ -352,11 +449,8 @@ export function createBridgeServer({ token, roots, idleMs = DEFAULT_IDLE_MS, env
     wake(session);
   }
 
-  async function createSession(workspace) {
-    const root = roots.get(workspace);
-    if (!root) {
-      return { status: 403, body: { error: `Unknown workspace ${workspace}`, code: "UNKNOWN_WORKSPACE" } };
-    }
+  async function createSession(requestedWorkspace, origin) {
+    const { name: workspace, root } = resolveWorkspace({ roots, rootDirs, workspace: requestedWorkspace, origin });
     if (sessions.size >= MAX_SESSIONS) {
       return { status: 429, body: { error: "Too many open bridge sessions.", code: "TOO_MANY_SESSIONS" } };
     }
@@ -488,13 +582,20 @@ export function createBridgeServer({ token, roots, idleMs = DEFAULT_IDLE_MS, env
     }
 
     if (request.method === "GET" && route === "/v1/health") {
-      const codex = binaryAvailable("codex", ["--version"], { cwd: roots.values().next().value });
+      const codex = binaryAvailable("codex", ["--version"], { cwd: roots.values().next().value ?? rootDirs[0] });
       return sendJson(response, 200, {
         ok: true,
         bridgeVersion: BRIDGE_VERSION,
         codex: { available: codex.available, detail: codex.detail },
-        workspaces: [...roots.keys()]
+        workspaces: [...roots.keys()],
+        rootDirs: rootDirs.length
       });
+    }
+
+    if (request.method === "POST" && route === "/v1/resolve") {
+      const body = await readJsonBody(request);
+      const { name } = resolveWorkspace({ roots, rootDirs, workspace: body?.workspace, origin: body?.origin });
+      return sendJson(response, 200, { workspace: name, source: roots.has(body?.workspace) ? "root" : "root-dir" });
     }
 
     if (request.method === "POST" && route === "/v1/sessions") {
@@ -503,16 +604,13 @@ export function createBridgeServer({ token, roots, idleMs = DEFAULT_IDLE_MS, env
       if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
         return sendJson(response, 400, { error: "A valid workspace name is required." });
       }
-      const result = await createSession(workspace);
+      const result = await createSession(workspace, body?.origin);
       return sendJson(response, result.status, result.body);
     }
 
     if (request.method === "POST" && route === "/v1/git") {
       const body = await readJsonBody(request);
-      const root = roots.get(String(body?.workspace ?? ""));
-      if (!root) {
-        return sendJson(response, 403, { error: `Unknown workspace ${body?.workspace}`, code: "UNKNOWN_WORKSPACE" });
-      }
+      const { root } = resolveWorkspace({ roots, rootDirs, workspace: body?.workspace, origin: body?.origin });
       const result = runGitSync(root, { action: body?.action, branch: body?.branch, message: body?.message });
       return sendJson(response, result.ok ? 200 : 422, result);
     }
@@ -552,7 +650,7 @@ export function createBridgeServer({ token, roots, idleMs = DEFAULT_IDLE_MS, env
     });
     handle(request, response).catch((error) => {
       if (!response.headersSent) {
-        sendJson(response, error?.status ?? 500, { error: error instanceof Error ? error.message : String(error) });
+        sendJson(response, error?.status ?? 500, { error: error instanceof Error ? error.message : String(error), ...(error?.code ? { code: error.code } : {}) });
       } else {
         response.destroy();
       }
@@ -594,11 +692,12 @@ async function main() {
   }
   const options = parseBridgeArgs(argv);
   const { host, port } = parseListen(options.listen);
-  const roots = parseRoots(options.roots);
+  const rootDirs = parseRootDirs(options.rootDirs);
+  const roots = parseRoots(options.roots, rootDirs);
   const token = loadToken({ tokenFile: options.tokenFile });
   const log = (line) => process.stderr.write(`[codex-bridge] ${new Date().toISOString()} ${line}\n`);
 
-  const bridge = createBridgeServer({ token, roots, idleMs: options.idleMs, log });
+  const bridge = createBridgeServer({ token, roots, rootDirs, idleMs: options.idleMs, log });
   await new Promise((resolve, reject) => {
     bridge.server.once("error", reject);
     bridge.server.listen(port, host, resolve);

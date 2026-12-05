@@ -193,7 +193,7 @@ Claude does not edit project files in this mode.
 /codex:delegate --branch feature/cli-flags add a --version flag and tests
 ```
 
-When `CODEX_COMPANION_REMOTE_URL` is set, Codex runs on a remote machine behind `codex-bridge.mjs`, and code moves through GitHub with `remote-sync --pull/--push`. See [docs/remote-bridge.md](docs/remote-bridge.md) for the setup, which uses a Cloudflare named tunnel, a bearer token, and a workspace allowlist.
+When `CODEX_COMPANION_REMOTE_URL` is set, Codex runs on a remote machine behind `codex-bridge.mjs`, and code moves through GitHub with `remote-sync --pull/--push`. See [docs/remote-bridge.md](docs/remote-bridge.md) for the setup, which uses a Cloudflare named tunnel, a bearer token, and allowed parent directories (`--root-dir`) or explicit workspace mappings (`--root`). Already-cloned repositories under a parent directory are matched automatically by Git origin.
 
 ### `/codex:status`
 

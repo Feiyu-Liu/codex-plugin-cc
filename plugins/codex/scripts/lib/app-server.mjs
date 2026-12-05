@@ -373,7 +373,7 @@ class RemoteCodexAppServerClient extends AppServerClientBase {
       this.remote,
       "POST",
       "/sessions",
-      { workspace: this.remote.workspace },
+      { workspace: this.remote.workspace, origin: this.remote.origin },
       { timeoutMs: 30000, retryBudgetMs: 30000 }
     );
     if (!created?.sessionId) {

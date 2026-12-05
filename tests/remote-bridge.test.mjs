@@ -15,6 +15,9 @@ import {
   parseBridgeArgs,
   parseListen,
   parseRoots,
+  parseRootDirs,
+  normalizeGitRemote,
+  resolveWorkspace,
   rewriteMessageCwd
 } from "../plugins/codex/scripts/codex-bridge.mjs";
 import { bridgeCall, bridgeRequest, getRemoteConfig, shouldBypassProxy } from "../plugins/codex/scripts/lib/remote.mjs";
@@ -37,12 +40,14 @@ function commitFile(repo, name, content, message = "init") {
  * Start a bridge serving a "remote" checkout backed by the fake Codex binary,
  * plus a separate "cloud" checkout whose companion talks to it over HTTP.
  */
-async function startBridge(t, { behavior = "review-ok", withOrigin = false } = {}) {
+async function startBridge(t, { behavior = "review-ok", withOrigin = false, rootDir = false } = {}) {
   const binDir = makeTempDir();
   installFakeCodex(binDir, behavior);
 
   let origin = null;
-  const remoteRepo = makeTempDir("codex-remote-root-");
+  const parentDir = makeTempDir("codex-parent-");
+  const remoteRepo = rootDir ? path.join(parentDir, "mac-checkout") : makeTempDir("codex-remote-root-");
+  fs.mkdirSync(remoteRepo, { recursive: true });
   if (withOrigin) {
     origin = makeTempDir("codex-origin-");
     run("git", ["init", "--bare", "-b", "main"], { cwd: origin });
@@ -61,10 +66,15 @@ async function startBridge(t, { behavior = "review-ok", withOrigin = false } = {
   initGitRepo(cloudRepo);
   commitFile(cloudRepo, "src/app.js", "export const value = 1;\n");
 
+  if (rootDir) {
+    run("git", ["remote", "add", "origin", "git@github.com:owner/project.git"], { cwd: remoteRepo });
+    run("git", ["remote", "add", "origin", "https://user:secret@github.com/owner/project"], { cwd: cloudRepo });
+  }
+
   const bridgeData = makeTempDir("codex-bridge-data-");
   const child = spawn(
     process.execPath,
-    [BRIDGE, "serve", "--listen", "127.0.0.1:0", "--root", `${WORKSPACE}=${remoteRepo}`],
+    [BRIDGE, "serve", "--listen", "127.0.0.1:0", ...(rootDir ? ["--root-dir", parentDir] : ["--root", `${WORKSPACE}=${remoteRepo}`])],
     {
       env: { ...buildEnv(binDir), CODEX_BRIDGE_TOKEN: TOKEN, CLAUDE_PLUGIN_DATA: bridgeData },
       stdio: ["ignore", "ignore", "pipe"]
@@ -108,6 +118,9 @@ async function startBridge(t, { behavior = "review-ok", withOrigin = false } = {
     CODEX_COMPANION_REMOTE_WORKSPACE: WORKSPACE,
     CLAUDE_PLUGIN_DATA: cloudData
   };
+  if (rootDir) {
+    delete env.CODEX_COMPANION_REMOTE_WORKSPACE;
+  }
   return { url, env, binDir, remoteRepo, cloudRepo, origin, stateFile: path.join(binDir, "fake-codex-state.json") };
 }
 
@@ -241,6 +254,11 @@ test("bridge rejects missing or wrong tokens and unknown workspaces", async (t) 
   const health = await bridgeCall(base, "GET", "/health");
   assert.equal(health.ok, true);
   assert.deepEqual(health.workspaces, [WORKSPACE]);
+  assert.equal(health.rootDirs, 0);
+  assert.deepEqual(await bridgeCall(base, "POST", "/resolve", { workspace: WORKSPACE }), {
+    workspace: WORKSPACE, source: "root"
+  });
+  assert.equal((await bridgeRequest(base, "POST", "/resolve", { workspace: "other" })).status, 403);
 
   const unknown = await bridgeRequest(base, "POST", "/sessions", { workspace: "other" });
   assert.equal(unknown.status, 403);
@@ -399,4 +417,96 @@ test("remote-sync pulls and pushes a working branch but refuses the default bran
   const blocked = runCompanion(ctx, ["remote-sync", "--pull", "feature/work", "--json"]);
   assert.notEqual(blocked.status, 0);
   assert.match(JSON.parse(blocked.stdout).detail, /uncommitted changes/);
+});
+
+
+test("remote origins normalize across HTTPS and SSH", () => {
+  for (const origin of [
+    "https://github.com/Feiyu-Liu/codex-plugin-cc",
+    "https://user:tok@github.com/Feiyu-Liu/codex-plugin-cc.git",
+    "git@github.com:Feiyu-Liu/codex-plugin-cc.git",
+    "ssh://git@github.com:22/Feiyu-Liu/codex-plugin-cc",
+    "https://github.com/Feiyu-Liu/codex-plugin-cc.git/"
+  ]) {
+    assert.equal(normalizeGitRemote(origin), "github.com/feiyu-liu/codex-plugin-cc");
+  }
+  for (const origin of [null, "", "invalid", "https://", "https://github.com/"]) {
+    assert.equal(normalizeGitRemote(origin), null);
+  }
+});
+
+test("parent workspaces resolve only direct, contained repos and reject ambiguity", () => {
+  const dir = makeTempDir();
+  const rootDirs = parseRootDirs([dir]);
+  const roots = new Map();
+  const origin = "https://github.com/owner/project";
+  const repo = (name, remote = origin) => {
+    const root = path.join(dir, name);
+    fs.mkdirSync(root, { recursive: true });
+    initGitRepo(root);
+    run("git", ["remote", "add", "origin", remote], { cwd: root });
+    return fs.realpathSync(root);
+  };
+  const first = repo("mac-name");
+  const resolve = (workspace, remote = null) => resolveWorkspace({ roots, rootDirs, workspace, origin: remote });
+  assert.deepEqual(resolve("cloud-name", origin), { name: "mac-name", root: first });
+  assert.equal(resolve("mac-name").root, first);
+  assert.equal(resolve("mac-name", "https://github.com/other/repo").root, first);
+  repo("second");
+  assert.throws(() => resolve("cloud-name", origin), { status: 409 });
+  assert.equal(resolve("mac-name", origin).root, first);
+  roots.set("cloud-name", first);
+  assert.equal(resolve("cloud-name", origin).root, first);
+  repo("nested/grandchild", "https://github.com/owner/nested");
+  const outside = makeTempDir();
+  initGitRepo(outside);
+  run("git", ["remote", "add", "origin", "https://github.com/owner/outside"], { cwd: outside });
+  fs.symlinkSync(outside, path.join(dir, "escape"), "dir");
+  for (const name of ["unknown", "escape", "grandchild", "../mac-name", "a..b", "a/b", "a\\b"]) {
+    assert.throws(() => resolve(name), { status: 403 });
+  }
+  assert.throws(() => resolve("unknown", "https://github.com/owner/outside"), { status: 403 });
+  assert.throws(() => resolve("unknown", "https://github.com/owner/nested"), { status: 403 });
+  assert.deepEqual(parseBridgeArgs(["--root-dir", dir, `--root-dir=${dir}`]).rootDirs, [dir, dir]);
+  assert.equal(parseRoots([], rootDirs).size, 0);
+  assert.throws(() => parseRootDirs([path.join(dir, "missing")]));
+});
+
+test("parent-only bridge resolves a differently named cloud checkout by origin", async (t) => {
+  const ctx = await startBridge(t, { rootDir: true });
+  const config = getRemoteConfig(ctx.cloudRepo, ctx.env);
+  assert.equal(config.origin, "https://github.com/owner/project");
+  assert.notEqual(config.workspace, "mac-checkout");
+  const health = await bridgeCall(config, "GET", "/health");
+  assert.deepEqual(health.workspaces, []);
+  assert.equal(health.rootDirs, 1);
+  const resolved = await bridgeCall(config, "POST", "/resolve", { workspace: config.workspace, origin: config.origin });
+  assert.deepEqual(resolved, { workspace: "mac-checkout", source: "root-dir" });
+  const session = await bridgeCall(config, "POST", "/sessions", { workspace: config.workspace, origin: config.origin });
+  assert.equal(session.workspace, "mac-checkout");
+  await bridgeCall(config, "DELETE", `/sessions/${session.sessionId}`);
+  const result = runCompanion(ctx, ["task", "--write", "fix the failing test"]);
+  assert.equal(result.status, 0, result.stderr);
+  const state = JSON.parse(fs.readFileSync(ctx.stateFile, "utf8"));
+  assert.ok(state.threads.length > 0);
+  for (const thread of state.threads) {
+    assert.equal(thread.cwd, fs.realpathSync(ctx.remoteRepo));
+  }
+  const setup = runCompanion(ctx, ["setup", "--json"]);
+  assert.equal(setup.status, 0, setup.stderr);
+  const report = JSON.parse(setup.stdout);
+  assert.equal(report.remote.workspaceKnown, true);
+  assert.equal(report.remote.workspace, "mac-checkout");
+  const git = await bridgeRequest(config, "POST", "/git", { workspace: config.workspace, origin: config.origin, action: "pull", branch: "main" });
+  assert.equal(git.status, 422);
+  assert.match(git.body.detail, /protected/);
+  const sync = runCompanion(ctx, ["remote-sync", "--pull", "main", "--json"]);
+  assert.match(JSON.parse(sync.stdout).detail, /protected/);
+  const sibling = path.join(path.dirname(ctx.remoteRepo), "duplicate");
+  fs.mkdirSync(sibling);
+  initGitRepo(sibling);
+  run("git", ["remote", "add", "origin", "https://github.com/owner/project"], { cwd: sibling });
+  const ambiguous = await bridgeRequest(config, "POST", "/resolve", { workspace: config.workspace, origin: config.origin });
+  assert.equal(ambiguous.status, 409);
+  assert.doesNotMatch(JSON.stringify(ambiguous.body), /\/Users\/|\/tmp\//);
 });

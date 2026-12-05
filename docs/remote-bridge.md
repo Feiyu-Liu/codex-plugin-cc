@@ -32,13 +32,15 @@ cloud Claude Code ── codex-companion.mjs ── HTTPS (long-poll) ──▶ 
    mkdir -p ~/.config/codex-bridge && (umask 077 && openssl rand -hex 32 > ~/.config/codex-bridge/token)
    ```
 
-4. Start the bridge. The workspace name (`myproj` below) is what the cloud side asks for. By default that is the basename of the cloud checkout; you can override it with `CODEX_COMPANION_REMOTE_WORKSPACE`.
+4. Start the bridge with a parent directory. Each Mac repository must already be cloned as a direct child; the bridge does not clone repositories.
 
    ```bash
-   node ~/codex-plugin-cc/plugins/codex/scripts/codex-bridge.mjs serve --token-file ~/.config/codex-bridge/token --root myproj=$HOME/src/myproj
+   node ~/codex-plugin-cc/plugins/codex/scripts/codex-bridge.mjs serve --token-file ~/.config/codex-bridge/token --root-dir "$HOME/src"
    ```
 
-   - Add more `--root name=dir` pairs to expose more checkouts.
+   - Repeat `--root-dir <dir>` for more parent directories, or use `--root name=dir` for explicit mappings.
+   - Matching order: explicit workspace name, then normalized Git `origin`, then a direct child repository with the workspace name. HTTPS and SSH origins match regardless of credentials, port, case or `.git` suffix. If multiple repositories share an origin, the directory matching the workspace name wins; unresolved ambiguity returns HTTP 409.
+   - The workspace defaults to the cloud checkout basename and can be overridden with `CODEX_COMPANION_REMOTE_WORKSPACE`. Only direct children with a `.git` entry qualify; nested repositories and symlinks escaping the parent are excluded.
    - The bridge refuses to listen on anything but loopback.
    - The bridge refuses token files that group or others can read.
 
@@ -73,7 +75,7 @@ cloud Claude Code ── codex-companion.mjs ── HTTPS (long-poll) ──▶ 
    cloudflared tunnel run codex-bridge
    ```
 
-6. Optional: keep the bridge running with launchd. Create `~/Library/LaunchAgents/com.example.codex-bridge.plist` with `ProgramArguments` set to `node`, the bridge path, `serve`, `--token-file …` and `--root …`. Set `KeepAlive` to `true`, and set `EnvironmentVariables.PATH` so that `node` and `codex` resolve. Load it with:
+6. Optional: keep the bridge running with launchd. Create `~/Library/LaunchAgents/com.example.codex-bridge.plist` with `ProgramArguments` set to `node`, the bridge path, `serve`, `--token-file …` and `--root-dir …`. Set `KeepAlive` to `true`, and set `EnvironmentVariables.PATH` so that `node` and `codex` resolve. Load it with:
 
    ```bash
    launchctl load ~/Library/LaunchAgents/com.example.codex-bridge.plist
@@ -84,7 +86,7 @@ cloud Claude Code ── codex-companion.mjs ── HTTPS (long-poll) ──▶ 
 ## 2. In the cloud environment
 
 - **Token.** Save the bearer token as a network secret for `codex.<your-domain>`. Use the environment's network secrets: Claude can open a secure form for it. The egress proxy then adds `Authorization: Bearer …` to every request to that host. The token never appears in chat, files or environment variables. Do not paste it into the conversation.
-- **Bridge URL.** Set the environment variable `CODEX_COMPANION_REMOTE_URL=https://codex.<your-domain>`. If the cloud checkout's directory name differs from the bridge workspace name, also set `CODEX_COMPANION_REMOTE_WORKSPACE`.
+- **Bridge URL.** Set the environment variable `CODEX_COMPANION_REMOTE_URL=https://codex.<your-domain>`. The client sends its Git origin automatically, so cloud and Mac checkout names may differ. Set `CODEX_COMPANION_REMOTE_WORKSPACE` when using an explicit mapping or disambiguating duplicate clones.
 - **Plugin.** Install the plugin in the cloud session, for example from your fork's marketplace.
 
 ## 3. Verify
